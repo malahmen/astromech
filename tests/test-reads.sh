@@ -5,7 +5,9 @@
 # status, and status and tidy build their rows and plan with the job runner. What they print must not change by a
 # byte, with --jobs 1 or 4, so the expected output below is the previous
 # engine's (main at a814128, run on this very fixture), kept literally; the
-# call counts are what changed.
+# call counts are what changed. Kamino item 354 changed the plan on purpose:
+# l-wt's merged 'parked', held by a clean linked worktree, is now planned with
+# that worktree, so it appears below where it did not before.
 #
 # No network: file:// remotes only.
 set -uo pipefail
@@ -95,12 +97,13 @@ EXPECTED_STATUS='T/code
 ├── k-unborn                                 [trunk]
 └── l-wt                                     [main]
      - free-l                                 2a7cbba
+     - parked                                 da8a6dc  + worktree T/l-wt-extra
 
 [branch *] = uncommitted changes
 [branch, N stashed] = N changes astromech stashed and nobody has picked up (git stash list)
 - branch   = already contained in the trunk on origin; astromech.sh tidy deletes these
              (where a repo has no origin, against its local trunk instead)
-7 branch(es) in 6 repo(s) can be tidied.'
+8 branch(es) in 6 repo(s) can be tidied.'
 for j in 1 4; do
     out="$(bash "$AM" status --jobs "$j" 2>"$T/err" | norm)"; rc=$?
     check "status --jobs ${j}: the same tree, byte for byte" same "$out" "$EXPECTED_STATUS"
@@ -131,8 +134,9 @@ EXPECTED_PLAN='branches already contained in their trunk — these would be dele
 
   T/code/l-wt  (merged into origin/main)
       free-l                                       2a7cbba
+      parked                                       da8a6dc  + its worktree T/l-wt-extra
 
-  7 branch(es) in 6 repo(s).
+  8 branch(es) in 6 repo(s), 1 with its worktree.
 
 '
 EXPECTED_NOTES='[warn]  T/code/d-detached: detached HEAD — left alone
@@ -192,13 +196,13 @@ g-tagged   ok: deleted v1 (was e43a138)
 h-flow     ok: deleted feat-h (was c5b0956)
 i-stale    refused: done-i
 j-local    ok: deleted shipped (was f71c9b2)
-l-wt       ok: deleted free-l (was 2a7cbba)"
+l-wt       ok: deleted free-l (was 2a7cbba), parked (was da8a6dc) and its worktree ${T}/l-wt-extra"
 out="$(sed -nE 's/^[0-9T:Z-]+ ([a-z]-[a-z]+ +(ok|refused): .*)/\1/p' "$T/del.err")"
 check "one line per repo it deleted in, exactly"         same "$out" "$EXPECTED_DEL"
 check "the plan printed first, as tidy --dry-run's"      same "$(norm < "$T/del.out"; echo x)" "${EXPECTED_PLAN}x"
 check "no other repo lines (planning prints nothing)"    [ "$(grep -cE '^[0-9T:Z-]+ [a-z]-[a-z]+ ' "$T/del.err")" -eq 6 ]
 check "git's refusal under the refused repo's line"      bash -c "grep -A3 -E ' i-stale +refused:' '$T/del.err' | grep -q 'not fully merged'"
-check "the summary and the REFUSED line, as before"      bash -c "grep -q 'Summary: 6 deleted, 1 refused\.' '$T/del.err' && grep -q 'REFUSED  .*/i-stale: done-i (fa33ffb) — git -C .* branch -D done-i  # contained in trunk2' '$T/del.err'"
+check "the summary and the REFUSED line, as before"      bash -c "grep -q 'Summary: 7 deleted, 1 refused\.' '$T/del.err' && grep -q 'REFUSED  .*/i-stale: done-i (fa33ffb) — git -C .* branch -D done-i  # contained in trunk2' '$T/del.err'"
 check "exit 1: a deletion was refused"                   [ "$rc" -eq 1 ]
 
 echo

@@ -111,7 +111,10 @@ check "its repository is"                       has "$R/wt" "$OUT"
 run tidy --yes
 check "tidy over everything exits 0"            test "$RC" -eq 0
 check "...with nothing refused"                 lacks "REFUSED" "$ERR"
-check "the branch the worktree holds stays"     have "$R/wt" parked
+# Kamino item 354: a clean linked worktree on a merged branch goes with the
+# branch (it used to keep both, for good).
+check "the merged branch the worktree held is gone" gone "$R/wt" parked
+check "...and the clean worktree with it"       test ! -d "$R/wt-linked"
 
 echo
 echo "== 142: the rest =="
