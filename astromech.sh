@@ -183,7 +183,10 @@ fetch) with the repo and the short sha, then asks before deleting any of them.
 Deletion is git branch -d, never -D, so git has to agree too. "Merged" is
 measured against origin/<trunk>, not the local one: a local trunk can be behind
 or hold commits that were never pushed. --dry-run lists and stops; --yes skips
-the question, which an unattended run must pass explicitly.
+the question, which an unattended run must pass explicitly. A merged branch
+held by a linked worktree goes with it - git worktree remove, never --force -
+when that worktree is clean, not locked and not mid-merge or rebase; otherwise
+both are kept and named. A worktree whose folder is gone has its record pruned.
 Exit status: 0 when no repo failed, 1 otherwise. Logs go to stderr.
 EOF
 }
@@ -1439,7 +1442,30 @@ _busy_branches() {
     done < <(git -C "$repo" worktree list --porcelain 2>/dev/null)
 }
 
-TIDY_PLAN=()        # "<repo>\t<branch>\t<base>\t<short sha>", in discovery order
+# _linked_worktrees REPO - one line per LINKED worktree of REPO that has a
+# branch checked out: "<path>\x1f<branch>\x1f<flags>", flags holding "locked"
+# and/or "prunable" (its folder is gone). The main worktree - REPO itself,
+# listed first - is never one of them: its branch is the checked-out one, and
+# tidy leaves that alone (Kamino item 354).
+_linked_worktrees() {
+    local repo="$1" line wt="" br="" fl="" n=0
+    _lw_emit() { (( n > 1 )) && [[ -n "$br" ]] && printf '%s\x1f%s\x1f%s\n' "$wt" "$br" "$fl"; return 0; }
+    while IFS= read -r line; do
+        case "$line" in
+            "worktree "*)          _lw_emit; wt="${line#worktree }"; br=""; fl=""; n=$(( n + 1 )) ;;
+            "branch refs/heads/"*) br="${line#branch refs/heads/}" ;;
+            locked|"locked "*)     fl+=" locked" ;;
+            prunable|"prunable "*) fl+=" prunable" ;;
+        esac
+    done < <(git -C "$repo" worktree list --porcelain 2>/dev/null)
+    _lw_emit
+}
+
+# "<repo>\t<branch>\t<base>\t<short sha>\t<worktree>\t<what to do with it>", in
+# discovery order. The last two are empty for a branch no worktree holds;
+# otherwise the linked worktree's path and "remove" (a clean worktree: git
+# worktree remove) or "prune" (its folder is already gone: git worktree prune).
+TIDY_PLAN=()
 TIDY_NOTES=()       # repos that could not be planned, and why
 TIDY_DELETED=0; TIDY_FAILED=0; TIDY_LINES=()
 TIDY_DONE=(); TIDY_REFUSED=()   # the last _tidy_apply's: "<branch> (was <sha>)", "<branch>"
@@ -1450,7 +1476,7 @@ TIDY_DONE=(); TIDY_REFUSED=()   # the last _tidy_apply's: "<branch> (was <sha>)"
 # worktree list and one for-each-ref --merged when some branch is a candidate
 # (Kamino item 239: it was a merge-base per branch, a rev-parse per sha).
 _tidy_plan_repo() {
-    local repo="$1" op trunk base b n=0 cands=()
+    local repo="$1" op trunk base b n=0 cands=() held=()
 
     if [[ "$(_work_tree "$repo")" != true ]]; then
         TIDY_NOTES+=("${repo}: not a git work tree"); return 0
@@ -1482,10 +1508,12 @@ _tidy_plan_repo() {
         # A branch checked out anywhere — here or in another worktree — has a
         # worktreepath, and git refuses to delete it. It must not appear in a
         # list that says it will be deleted.
-        [[ -n "${S_WTP[$b]}" ]] && continue
+        # A branch held by a LINKED worktree is weighed below, with that
+        # worktree (Kamino item 354).
+        [[ -n "${S_WTP[$b]}" ]] && { held+=("$b"); continue; }
         cands+=("$b")
     done
-    if (( ${#cands[@]} )); then
+    if (( ${#cands[@]} + ${#held[@]} )); then
         local -A busy=() merged=()
         while IFS= read -r b; do [[ -n "$b" ]] && busy[$b]=1; done < <(_busy_branches "$repo")
         # Contained in the base: exactly merge-base --is-ancestor, for every
@@ -1495,9 +1523,50 @@ _tidy_plan_repo() {
         for b in "${cands[@]}"; do
             [[ -n "${busy[$b]:-}" ]] && continue
             [[ -n "${merged[$b]:-}" ]] || continue
-            TIDY_PLAN+=("${repo}"$'\t'"${b}"$'\t'"${base}"$'\t'"${S_REF[refs/heads/$b]:-?}")
+            TIDY_PLAN+=("${repo}"$'\t'"${b}"$'\t'"${base}"$'\t'"${S_REF[refs/heads/$b]:-?}"$'\t\t')
             n=$(( n + 1 ))
         done
+        # A merged branch checked out in a linked worktree: the worktree is
+        # what sessions forget to remove, and while it stands the branch can
+        # not be deleted either (Kamino item 354). Both go together, and only
+        # when nothing in the worktree would be lost: nothing modified or
+        # untracked, no merge or rebase under way, not locked. git's own
+        # `worktree remove` (never --force) checks the first again before it
+        # removes anything. A worktree whose folder is gone holds nothing:
+        # its record is pruned.
+        if (( ${#held[@]} || ${#busy[@]} )); then
+            local -A wtp=() wtf=()
+            local p f st
+            while IFS=$'\x1f' read -r p b f; do [[ -n "$b" ]] && { wtp[$b]="$p"; wtf[$b]="$f"; }; done \
+                < <(_linked_worktrees "$repo")
+            # A worktree whose folder was deleted by hand may not show in
+            # %(worktreepath), only in git's worktree list: its branch then
+            # looked busy above. It is held all the same.
+            for b in "${cands[@]}"; do
+                [[ -n "${busy[$b]:-}" && "${wtf[$b]:-}" == *prunable* ]] && held+=("$b")
+            done
+            for b in "${held[@]}"; do
+                p="${wtp[$b]:-}"
+                [[ -n "$p" ]] || continue                 # checked out here, in the main worktree
+                [[ -n "${merged[$b]:-}" ]] || continue    # work in progress
+                case "${wtf[$b]}" in
+                    *locked*)
+                        TIDY_NOTES+=("${repo}: worktree ${p} holds merged branch ${b} but is locked — kept"); continue ;;
+                    *prunable*) st=prune ;;
+                    *)
+                        op="$(_in_progress "$p")"
+                        if [[ -n "$op" ]]; then
+                            TIDY_NOTES+=("${repo}: worktree ${p} holds merged branch ${b} with a ${op} in progress — kept"); continue
+                        fi
+                        if [[ -n "$(git -C "$p" status --porcelain --untracked-files=all 2>/dev/null)" ]]; then
+                            TIDY_NOTES+=("${repo}: worktree ${p} holds merged branch ${b} with uncommitted or untracked files — kept"); continue
+                        fi
+                        st=remove ;;
+                esac
+                TIDY_PLAN+=("${repo}"$'\t'"${b}"$'\t'"${base}"$'\t'"${S_REF[refs/heads/$b]:-?}"$'\t'"${p}"$'\t'"${st}")
+                n=$(( n + 1 ))
+            done
+        fi
     fi
     dbg "${repo}: ${n} branch(es) contained in ${base}"
 }
@@ -1507,19 +1576,29 @@ _tidy_plan_repo() {
 # The short sha is the recovery handle: git branch <name> <sha> brings a branch
 # back, and nothing else printed here identifies the commit.
 _tidy_print_plan() {
-    local p repo b base cur="" sha repos=0
+    local p repo b base cur="" sha wt wst repos=0 nwt=0
     if (( ${#TIDY_PLAN[@]} )); then
         printf 'branches already contained in their trunk — these would be deleted:\n\n'
         for p in "${TIDY_PLAN[@]}"; do
-            IFS=$'\t' read -r repo b base sha <<< "$p"
+            IFS=$'\t' read -r repo b base sha wt wst <<< "$p"
             if [[ "$repo" != "$cur" ]]; then
                 (( repos )) && printf '\n'
                 cur="$repo"; repos=$(( repos + 1 ))
                 printf '  %s  (merged into %s)\n' "${repo/#$HOME/\~}" "$base"
             fi
-            printf '      %-44s %s\n' "$b" "$sha"
+            # The worktree on the branch's own line: one line per branch, as
+            # status prints it and as anything reading the list expects.
+            case "$wst" in
+                remove) printf '      %-44s %s  + its worktree %s\n' "$b" "$sha" "${wt/#$HOME/\~}"; nwt=$(( nwt + 1 )) ;;
+                prune)  printf '      %-44s %s  + its worktree record (folder gone: %s)\n' "$b" "$sha" "${wt/#$HOME/\~}"; nwt=$(( nwt + 1 )) ;;
+                *)      printf '      %-44s %s\n' "$b" "$sha" ;;
+            esac
         done
-        printf '\n  %d branch(es) in %d repo(s).\n\n' "${#TIDY_PLAN[@]}" "$repos"
+        if (( nwt )); then
+            printf '\n  %d branch(es) in %d repo(s), %d with its worktree.\n\n' "${#TIDY_PLAN[@]}" "$repos" "$nwt"
+        else
+            printf '\n  %d branch(es) in %d repo(s).\n\n' "${#TIDY_PLAN[@]}" "$repos"
+        fi
     fi
     if (( ${#TIDY_NOTES[@]} )); then
         local note
@@ -1559,15 +1638,32 @@ _tidy_confirm() {
 # is read again here, not taken from the plan: it is the recovery handle, and
 # the branch may have moved while the question was open.
 _tidy_apply() {
-    local p repo b base sha
+    local p repo b base sha wt wst with
     TIDY_DONE=(); TIDY_REFUSED=()
     for p in "${TIDY_PLAN[@]}"; do
-        IFS=$'\t' read -r repo b base _ <<< "$p"
+        IFS=$'\t' read -r repo b base _ wt wst <<< "$p"
         sha="$(git -C "$repo" rev-parse --short "refs/heads/${b}" 2>/dev/null || echo '?')"
+        with=""
+        # The worktree first: while it holds the branch, git will not delete
+        # it. `worktree remove` without --force is git's own clean check, as
+        # -d is for the branch; a refusal keeps both (Kamino item 354).
+        case "$wst" in
+            remove)
+                if ! _git "$repo" worktree remove "$wt"; then
+                    TIDY_FAILED=$(( TIDY_FAILED + 1 ))
+                    TIDY_REFUSED+=("$b")
+                    TIDY_LINES+=("REFUSED  ${repo/#$HOME/\~}: worktree ${wt/#$HOME/\~} (holds ${b}, ${sha}) not removed — git -C ${repo/#$HOME/\~} worktree remove ${wt/#$HOME/\~}")
+                    continue
+                fi
+                with=" and its worktree ${wt/#$HOME/\~}" ;;
+            prune)
+                _git "$repo" worktree prune || true
+                with=" and its worktree record" ;;
+        esac
         if _git "$repo" branch -d "$b"; then
             TIDY_DELETED=$(( TIDY_DELETED + 1 ))
-            TIDY_DONE+=("${b} (was ${sha})")
-            info "deleted ${b} (was ${sha}) in ${repo/#$HOME/\~}"
+            TIDY_DONE+=("${b} (was ${sha})${with}")
+            info "deleted ${b} (was ${sha})${with} in ${repo/#$HOME/\~}"
         else
             # git's -d test is narrower than this plan's: it asks whether the
             # branch is contained in HEAD or in its own upstream, so a local
@@ -1617,8 +1713,10 @@ cmd_tidy() {
         info "Dry run — nothing was deleted."
         return 0
     fi
-    local gate=0
-    _tidy_confirm "Delete ${#TIDY_PLAN[@]} merged branch(es)?" || gate=$?
+    local gate=0 q="Delete ${#TIDY_PLAN[@]} merged branch(es)?" nwt=0 p
+    for p in "${TIDY_PLAN[@]}"; do [[ "$p" == *$'\t'remove || "$p" == *$'\t'prune ]] && nwt=$(( nwt + 1 )); done
+    (( nwt )) && q="Delete ${#TIDY_PLAN[@]} merged branch(es), ${nwt} with its worktree?"
+    _tidy_confirm "$q" || gate=$?
     case "$gate" in
         0) ;;
         2) return 0 ;;   # declined — nothing was asked of git, nothing failed
@@ -2007,7 +2105,7 @@ _status_rel() {
 # Three git calls in the common case: discovery's rev-parse, then status and
 # for-each-ref here, which the plan reuses (it was fifteen; Kamino item 239).
 _status_body() {
-    local k="$1" i="${_PAR_TG[$1]}" repo br ns=0 entry p pbr pbase psha note kids="" lb=0
+    local k="$1" i="${_PAR_TG[$1]}" repo br ns=0 entry p pbr pbase psha pwt pwst note kids="" lb=0
     local TIDY_PLAN=() TIDY_NOTES=()
     repo="${REPO_LIST[$i]}"
     _snap "$repo" status
@@ -2025,7 +2123,7 @@ _status_body() {
     # trunk plans no work, and the loop below never runs.
     _tidy_plan_repo "$repo"
     for p in "${TIDY_PLAN[@]}"; do
-        IFS=$'\t' read -r _ pbr pbase psha <<<"$p"
+        IFS=$'\t' read -r _ pbr pbase psha pwt pwst <<<"$p"
         # A base that is not on origin is a weaker claim — the work is only
         # known to be on this machine — so it is labelled rather than
         # silently mixed in with the rest.
@@ -2033,6 +2131,10 @@ _status_body() {
         if [[ "$pbase" != origin/* ]]; then
             note="  (vs the local ${pbase} — no origin)"; lb=1
         fi
+        case "$pwst" in
+            remove) note+="  + worktree ${pwt/#$HOME/\~}" ;;
+            prune)  note+="  + worktree record (folder gone)" ;;
+        esac
         kids+="$(printf -- '- %-38s %s%s' "$pbr" "$psha" "$note")"$'\n'
     done
     _par_result "$k" "$entry" "${kids%$'\n'}" "$ns" "${#TIDY_PLAN[@]}" "$lb"

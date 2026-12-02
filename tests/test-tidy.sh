@@ -136,7 +136,9 @@ check "a branch only origin/main holds IS listed"  bash -c 'grep -qw past <<<"$O
 
 echo "## 3. branches git will not let go of"
 check "a checked-out branch is not listed"    bash -c '! grep -qw current <<<"$OUT"'
-check "a worktree-held branch is not listed"  bash -c '! grep -qw parked <<<"$OUT"'
+# Kamino item 354: held by a CLEAN linked worktree, a merged branch is listed
+# with that worktree (tests/test-tidy-worktrees.sh has the rest).
+check "a clean worktree's merged branch is listed with it" bash -c 'grep -qw parked <<<"$OUT" && grep -q "+ its worktree .*wt-extra" <<<"$OUT"'
 check "a repo mid-rebase is reported"         has "rebase in progress" "$ERR"
 check "  and its branch is not listed"        bash -c '! grep -qw stuck <<<"$OUT"'
 check "no origin: the weaker yardstick is named" has "no origin/main" "$ERR"
@@ -286,6 +288,11 @@ check "  but the dirty legend stays"           has "uncommitted changes" "$OUT"
 check "  and the repo is still shown"          has "solo" "$OUT"
 
 echo "## 10. nothing to do"
+# Kamino item 354: wt's merged 'parked' sits in a clean linked worktree, so
+# the first run takes both; the second has nothing left.
+run tidy --repo "$R/wt" --yes
+check "the first run takes the worktree's merged branch" gone "$R/wt" parked
+check "  and the worktree"                    test ! -d "$T/wt-extra"
 run tidy --repo "$R/wt" --yes
 check "a repo with nothing to tidy exits 0"   test "$RC" -eq 0
 check "  and says so"                         has "Nothing to tidy" "$ERR"

@@ -101,14 +101,42 @@ Two things make it safe rather than merely careful:
   leaves the branch alone — forcing it is the operator's decision, not a
   script's.
 
-Branches that are the trunk, checked out, or held by another worktree (being
-rebased or bisected there included) never appear in the list - and neither do
+Branches that are the trunk, checked out here, or being rebased or bisected in
+another worktree never appear in the list - and neither do
 the long-lived names `main`, `master`, `develop`, `development`, `trunk`,
 `stable`, `release/*` and `hotfix/*`, whatever `origin/HEAD` names as the trunk
 (in a git-flow repo a `main` behind `develop` is "merged", and is still not
 tidied). Repos mid-rebase, on a detached HEAD, or with no trunk are reported and
 left alone. A linked worktree (`git worktree add`) under a root is part of its
 repository, not a second one.
+
+**A merged branch held by a linked worktree goes with that worktree.** That is
+the worktree a session made for a fix and forgot to remove once the PR
+landed - and while it stands, git will not delete the branch either. `tidy`
+lists the two together and removes both, the worktree first:
+
+```console
+  ~/code/kalimdor  (merged into origin/main)
+      fix/escort-summons                           785a3cb  + its worktree ~/wt/escort-summons
+      fix/run-step-timing                          1f160cd  + its worktree record (folder gone: ~/wt/run-step-timing)
+```
+
+Only when nothing in the worktree would be lost:
+
+- nothing modified or untracked in it (ignored files, such as a build
+  directory, go with it - they are what `git worktree remove` removes too);
+- no merge, rebase, cherry-pick, revert or bisect under way there;
+- not locked (`git worktree lock`).
+
+A worktree that fails any of these is kept, branch and all, and named with
+the reason. The removal is `git worktree remove` **without `--force`** - git's
+own check again, as `-d` is for the branch - so one git refuses (it holds a
+submodule, or changed since the plan) is reported as REFUSED with the command,
+never forced. A worktree whose folder was already deleted by hand holds
+nothing: its record is pruned (`git worktree prune`) and the branch deleted.
+git's prune takes no path, so it drops every record in that repository whose
+folder is gone - records only, never a branch or a file.
+`status` shows these entries the same way, with `+ worktree <path>`.
 
 `status` shows the same branches under each repo, so you can see what has piled
 up without being asked to delete anything:
